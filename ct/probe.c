@@ -6,8 +6,9 @@
  * Usage: probe <directory>
  *
  * Writes files in <directory> the way the collector does (gzopen_w,
- * gz_hash_init, gzwrite, gzoffset, gzclose_hash) and checks that each hash is
- * the SHA-256 of the file as written and that the size is the file's size. It
+ * gz_hash_init, gzwrite, gzoffset, gzflush, gzsetparams, gzclose_hash) and
+ * checks that each hash is the SHA-256 of the file as written and that the
+ * size is the file's size. It
  * prints "<hash> <size> <file>" for each, so ct/ci.py can recompute the hash
  * independently. It also exercises the rest of the zlib API the collector uses.
  * It exits 0 only if every check passes.
@@ -79,9 +80,12 @@ static unsigned char *make_data(size_t length)
 /*
  * Writes data in chunks to path, opened with mode, hashing from the start the
  * way the collector does, and checks gzclose_hash's results against the file.
+ * With switch_strategy, every other chunk is written Huffman-only, switched
+ * the way the collector writes file content (JSONWriter::setGzipStrategy):
+ * gzflush(Z_SYNC_FLUSH), then gzsetparams().
  */
 static void write_and_check(const wchar_t *path, const char *mode, const unsigned char *data,
-                            size_t length, size_t chunk, const char *what)
+                            size_t length, size_t chunk, int switch_strategy, const char *what)
 {
     gzFile file;
     unsigned char hash[32];
@@ -89,6 +93,7 @@ static void write_and_check(const wchar_t *path, const char *mode, const unsigne
     unsigned char *written;
     size_t written_size = 0;
     size_t offset;
+    size_t index;
     z_off64_t compressed_size = -1;
     int ok = 1;
     char label[160];
@@ -99,10 +104,15 @@ static void write_and_check(const wchar_t *path, const char *mode, const unsigne
         return;
     }
     gz_hash_init(file);
-    for (offset = 0; offset < length; offset += chunk) {
+    for (offset = 0, index = 0; offset < length; offset += chunk, index++) {
         unsigned put = (unsigned) (length - offset < chunk ? length - offset : chunk);
         /* The collector checks gzoffset before each write to split its output. */
         ok &= gzoffset(file) >= 0;
+        if (switch_strategy) {
+            ok &= gzflush(file, Z_SYNC_FLUSH) == Z_OK;
+            ok &= gzsetparams(file, Z_DEFAULT_COMPRESSION,
+                              index % 2 ? Z_HUFFMAN_ONLY : Z_DEFAULT_STRATEGY) == Z_OK;
+        }
         ok &= gzwrite(file, data + offset, put) == (int) put;
     }
     ok &= gzclose_hash(file, hash, &compressed_size) == Z_OK;
@@ -153,17 +163,21 @@ static void probe_gz(const wchar_t *directory)
     memset(zeros, 0, sizeof(zeros));
 
     swprintf(path, 1024, L"%ls\\compressed.json.gz", directory);
-    write_and_check(path, "wb", data, length, 64 * 1024 + 3, "compressed, 64 KiB writes");
+    write_and_check(path, "wb", data, length, 64 * 1024 + 3, 0, "compressed, 64 KiB writes");
     read_and_check(path, data, length, "compressed file reads back");
 
     swprintf(path, 1024, L"%ls\\small-writes.json.gz", directory);
-    write_and_check(path, "wb", data, 200000, 37, "compressed, small writes");
+    write_and_check(path, "wb", data, 200000, 37, 0, "compressed, small writes");
+
+    swprintf(path, 1024, L"%ls\\strategy-switch.json.gz", directory);
+    write_and_check(path, "wb", data, length, 300000, 1, "compressed, switching to Huffman-only and back");
+    read_and_check(path, data, length, "strategy-switched file reads back");
 
     swprintf(path, 1024, L"%ls\\transparent.json", directory);
-    write_and_check(path, "wbT", data, length, 100000, "transparent (T) write");
+    write_and_check(path, "wbT", data, length, 100000, 0, "transparent (T) write");
 
     swprintf(path, 1024, L"%ls\\empty.json.gz", directory);
-    write_and_check(path, "wb", data, 0, 1, "empty file");
+    write_and_check(path, "wb", data, 0, 1, 0, "empty file");
 
     /* gzclose_hash without gz_hash_init reports zeros but still the size. */
     swprintf(path, 1024, L"%ls\\unhashed.json.gz", directory);
@@ -190,6 +204,7 @@ static void probe_api(void)
     unsigned char restored[256];
     uLongf compressed_length = sizeof(compressed);
     uLongf restored_length = sizeof(restored);
+    uLong gzip_length;
     z_stream stream;
     int ret;
 
@@ -213,6 +228,36 @@ static void probe_api(void)
     ret = deflate(&stream, Z_FINISH);
     check(ret == Z_STREAM_END, "deflate");
     check(deflateEnd(&stream) == Z_OK, "deflateEnd");
+
+    /* EwfSegmentWriter: compressBound sizes the buffer for compress2. */
+    compressed_length = compressBound(sizeof(text));
+    check(compressed_length <= sizeof(compressed), "compressBound");
+    ret = compress2(compressed, &compressed_length, text, sizeof(text), Z_DEFAULT_COMPRESSION);
+    restored_length = sizeof(restored);
+    check(ret == Z_OK && uncompress(restored, &restored_length, compressed, compressed_length) == Z_OK &&
+          restored_length == sizeof(text) && memcmp(restored, text, sizeof(text)) == 0, "compress2");
+
+    /* TSKTextFile: inflateInit2 with MAX_WBITS + 32 detects a gzip header. */
+    memset(&stream, 0, sizeof(stream));
+    ret = deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY);
+    stream.next_in = (Bytef *) text;
+    stream.avail_in = sizeof(text);
+    stream.next_out = compressed;
+    stream.avail_out = sizeof(compressed);
+    ret = ret == Z_OK ? deflate(&stream, Z_FINISH) : ret;
+    gzip_length = stream.total_out;
+    deflateEnd(&stream);
+    check(ret == Z_STREAM_END, "deflate to gzip");
+    memset(&stream, 0, sizeof(stream));
+    ret = inflateInit2(&stream, MAX_WBITS + 32);
+    stream.next_in = compressed;
+    stream.avail_in = (uInt) gzip_length;
+    stream.next_out = restored;
+    stream.avail_out = sizeof(restored);
+    ret = ret == Z_OK ? inflate(&stream, Z_SYNC_FLUSH) : ret;
+    check(ret == Z_STREAM_END && stream.total_out == sizeof(text) && memcmp(restored, text, sizeof(text)) == 0,
+          "inflate detects gzip");
+    check(inflateEnd(&stream) == Z_OK, "inflateEnd");
 
     /* EwfSegmentWriter: adler32 started from 1, over "abc". */
     check(adler32(1, (const Bytef *) "abc", 3) == 0x024d0127UL, "adler32");

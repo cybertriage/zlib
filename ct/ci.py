@@ -5,8 +5,9 @@ Usage:
   ci.py fetch-mbedtls <directory>
       Downloads the Mbed TLS package that ct/mbedtls.json pins, checks its
       SHA-256, extracts it into <directory> and prints the package's path.
-  ci.py check --lib <zlibstat.lib>
-      Checks the static library. Exits 1 if any check fails.
+  ci.py check --lib <zlibstat.lib> --zconf <generated zconf.h>
+      Checks the static library and the zconf.h CMake generated for it.
+      Exits 1 if any check fails.
   ci.py run-probe --exe <probe.exe> --dir <directory>
       Runs the probe, which writes gzip files into <directory>, and checks
       each hash and size it reports against the file, with Python's hashlib.
@@ -34,9 +35,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Functions Cyber Triage calls, as ZLIB_WINAPI (stdcall) decorates them.
 EXPECTED_EXPORTS = (
     "_gz_hash_init@4", "_gzclose_hash@12", "_gzclose_hash_w@12", "_gzopen_w@8",
-    "_gzwrite@12", "_gzoffset@4", "_gzclose@4", "_deflateInit_@16", "_deflate@8",
-    "_deflateEnd@4", "_compress@16", "_adler32@12",
+    "_gzopen@8", "_gzwrite@12", "_gzflush@8", "_gzsetparams@12", "_gzoffset@4",
+    "_gzread@12", "_gzclose@4", "_deflateInit_@16", "_deflate@8", "_deflateEnd@4",
+    "_inflateInit2_@16", "_inflate@8", "_inflateEnd@4", "_compress@16",
+    "_compress2@20", "_compressBound@4", "_adler32@12",
 )
+
+# The settings CMakeLists.txt writes into zconf.h, right after "#define ZCONF_H",
+# each as a #define or as an "#undef" comment.
+ZCONF_SETTINGS = ("Z_PREFIX", "HAVE_STDARG_H", "HAVE_UNISTD_H")
 
 # Mbed TLS functions the hashing patch calls. The library leaves them to the
 # Mbed TLS library the executable links.
@@ -161,6 +168,33 @@ def describe_object(body):
     return info
 
 
+def zconf_problem(generated, upstream):
+    """Returns how the generated zconf.h differs from upstream's zconf.h with
+    CMake's settings added, or None if it doesn't.
+
+    CMakeLists.txt copies zconf.h up to and including the blank line after
+    "#define ZCONF_H", adds the settings, then copies the rest from that blank
+    line on, so the blank line appears twice.
+    """
+    generated, upstream = generated.splitlines(), upstream.splitlines()
+    if "#define ZCONF_H" not in upstream:
+        return "upstream's zconf.h has no \"#define ZCONF_H\" line"
+    after = upstream.index("#define ZCONF_H") + 1
+    if generated[:after + 1] != upstream[:after] + [""]:
+        return f"the lines up to \"#define ZCONF_H\" differ: {generated[:after + 1]}"
+    settings = generated[after + 1:after + 1 + len(ZCONF_SETTINGS)]
+    for line, name in zip(settings, ZCONF_SETTINGS):
+        if not re.fullmatch(rf"#define {name}\b.*|/\* #undef {name} \*/", line):
+            return f"expected the {name} setting, found {line!r}"
+    rest = generated[after + 1 + len(ZCONF_SETTINGS):]
+    if rest != upstream[after:]:
+        difference = next((f"{line!r} where upstream has {original!r}"
+                           for line, original in zip(rest, upstream[after:]) if line != original),
+                          f"{len(rest)} lines where upstream has {len(upstream) - after}")
+        return f"the rest differs from upstream's: {difference}"
+    return None
+
+
 # ---- commands ---------------------------------------------------------------
 
 def fetch_mbedtls(arguments):
@@ -233,6 +267,14 @@ def check(arguments):
     report.append(f"Windows APIs imported: {' '.join(windows) if windows else 'none'}")
     report.append(f"external references: {' '.join(sorted(undefined))}")
 
+    with open(arguments.zconf, encoding="latin1") as file_object:
+        generated = file_object.read()
+    with open(os.path.join(HERE, os.pardir, "zconf.h"), encoding="latin1") as file_object:
+        upstream = file_object.read()
+    problem = zconf_problem(generated, upstream)
+    expect(problem is None, "zconf.h is upstream's with only CMake's settings added"
+           + (f"; {problem}" if problem else ""))
+
     print("\n".join(report))
     print(f"{len(failures)} check(s) failed" if failures else "all checks passed")
     return 1 if failures else 0
@@ -253,8 +295,8 @@ def run_probe(arguments):
         ok = actual_hash == expected_hash and actual_size == size
         print(f"{'PASS' if ok else 'FAIL'}: hashlib agrees for {os.path.basename(path)}: {actual_hash} {actual_size}")
         failures += not ok
-    if files < 4:
-        print(f"FAIL: the probe reported {files} files, not at least 4")
+    if files < 5:
+        print(f"FAIL: the probe reported {files} files, not at least 5")
         failures += 1
     print(f"{failures} check(s) failed" if failures else "all checks passed")
     return 1 if failures else 0
@@ -267,6 +309,7 @@ def main():
     fetch_parser.add_argument("directory")
     check_parser = commands.add_parser("check")
     check_parser.add_argument("--lib", required=True)
+    check_parser.add_argument("--zconf", required=True)
     probe_parser = commands.add_parser("run-probe")
     probe_parser.add_argument("--exe", required=True)
     probe_parser.add_argument("--dir", required=True)

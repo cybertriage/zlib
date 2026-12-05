@@ -32,7 +32,9 @@ build zlib without Mbed TLS, which the patched `zlib.h` includes, so they would
 always fail.
 
 **Added:** `.github/workflows/ct_release.yml` and everything in `ct/`: the
-release build, its checks and this README.
+release build, its checks and this README. `.gitattributes` checks `zconf.h`
+out with LF line endings, which CMake's `zconf.h` generation needs (see The
+build).
 
 **For code built against this zlib:** compression and decompression are
 upstream's; the patch only reads the bytes written. `z_stream` is larger than
@@ -47,7 +49,8 @@ on: the gzip stream, header and trailer included, or the raw data for a
 transparent (`"T"`) write. `gzclose_hash()` closes the file like `gzclose()`,
 and first stores the hash, or 32 zero bytes if hashing was not started or
 failed, and the file offset, which for a new file is its size. The collector
-calls `gzopen_w`, `gz_hash_init`, then `gzwrite` and `gzoffset`, then
+calls `gzopen_w`, `gz_hash_init`, then `gzwrite`, `gzoffset`, `gzflush` and
+`gzsetparams` (it writes large file content Huffman-only), then
 `gzclose_hash`, so the hash and size are those of the file on disk.
 
 The patch comes from APriestman/zlib's `addHashing` branch (12fcb17263),
@@ -58,7 +61,10 @@ applies to 1.4 unchanged:
   it was given, or fail with `EAGAIN`, and zlib writes the rest later. The
   1.3.1 patch hashed each buffer before writing it, which would hash a retried
   remainder twice. The fork hashes what each `write()` actually wrote, after
-  it succeeds, so the hash is still exactly that of the file.
+  it succeeds, so the hash is still exactly that of the file. The same goes
+  for a `write()` that fails outright: zlib keeps the bytes and `gzclose()`
+  writes them again, which the collector relies on after a failed flush, and
+  they are hashed once, when that write succeeds.
 - `gzclose_hash_w()` was a copy of `gzclose_w()`. Now `gzclose_w()` calls
   `gzclose_hash_w()` without outputs, so they cannot drift apart, and
   `gzclose()` frees an unfinished hash, as on the collector's error path.
@@ -81,8 +87,11 @@ applies to 1.4 unchanged:
 - **`gzwrite()` buffer overflow fixed** (CVE-2026-85091).
 - **No Visual Studio projects.** zlib 1.3.2 removed `contrib/vstudio`, which
   built the old library. The fork builds with zlib's CMake build instead.
-- The collector's other zlib calls, `deflateInit`/`deflate`/`deflateEnd`,
-  `compress`, `adler32` and `crc32`, are unchanged; the probe exercises them.
+- The collector's other zlib calls are unchanged, and the probe exercises
+  each: `gzopen` and `gzread` (`igzstream`), `inflateInit2` with gzip
+  detection, `inflate` and `inflateEnd` (`TSKTextFile`),
+  `deflateInit`/`deflate`/`deflateEnd` and `compress` (`JSONWriter`), and
+  `compressBound`, `compress2` and `adler32` (`EwfSegmentWriter`).
 
 ## Mbed TLS
 
@@ -123,7 +132,9 @@ tools and Windows XP support on the runner. The library is built with:
 
 CMake names the library `libzs.lib`; the package calls it `zlibstat.lib`, the
 name the collector links. The package's `zconf.h` is the one CMake generated
-for the build.
+for the build. CMake makes it by splitting `zconf.h` at fixed byte offsets
+that assume LF line endings, so `.gitattributes` checks `zconf.h` out with LF
+even where Git converts to CRLF, as it does on the Windows runner.
 
 ## The checks
 
@@ -131,14 +142,16 @@ for the build.
 `/GL` object, none refers to a PDB, all were compiled by the v141_xp compiler
 (19.1x), none names a default library, the library defines the stdcall
 functions the collector calls, and it defines no Mbed TLS function but leaves
-the SHA-256 ones to the executable.
+the SHA-256 ones to the executable. It also fails it unless the generated
+`zconf.h` is upstream's `zconf.h` with only CMake's three settings added.
 
 `ct/probe.c` is then built four times, as each collector configuration links
 `zlibstat.lib`: v141_xp `/MT` (Release_XPNoLibs), v142 `/MT` (Release_NoLibs
 and its variants), v142 `/MD` (Release, Release_UAC) and v142 `/MDd`
 (Debug), each with the matching `mbedTLS.lib`, and links with warnings as
 errors. Each run writes gzip files as the collector does, with large and
-small writes, a transparent write and an empty file, checks the hash and size
+small writes, writes that switch to Huffman-only and back with `gzflush` and
+`gzsetparams`, a transparent write and an empty file, checks the hash and size
 `gzclose_hash` reports against the file, reads the file back, and exercises
 the rest of the zlib API the collector uses. `ct/ci.py run-probe` then
 recomputes each file's SHA-256 and size independently with Python's hashlib.
