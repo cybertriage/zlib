@@ -79,7 +79,7 @@ jobs:
         New-Item -ItemType Directory -Path "dist\${Env:PACKAGE}" | Out-Null
         Copy-Item -Path build\Release\libzs.lib -Destination "dist\${Env:PACKAGE}\zlibstat.lib"
         Copy-Item -Path zlib.h, build\zconf.h, LICENSE -Destination "dist\${Env:PACKAGE}"
-        python ct\ci.py check --lib "dist\${Env:PACKAGE}\zlibstat.lib" | Tee-Object -FilePath build\check.txt
+        python ct\ci.py check --lib "dist\${Env:PACKAGE}\zlibstat.lib" --zconf "dist\${Env:PACKAGE}\zconf.h" | Tee-Object -FilePath build\check.txt
         If (${LASTEXITCODE} -ne 0) { Exit 1 }
     - name: Build and run the probes
       # Each toolset and C runtime a collector configuration links zlibstat.lib

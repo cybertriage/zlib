@@ -1,0 +1,7 @@
+# CMakeLists.txt builds the installed zconf.h by splitting zconf.h at fixed byte
+# offsets (244 and 245) that assume LF line endings. On Windows CMake reads the
+# file in text mode but seeks by byte, so a CRLF checkout, Git for Windows'
+# default, moves the split back by the eight carriage returns before it and
+# leaves a stray "ZCONF_H" line in the generated header. ct/ci.py check catches
+# that.
+zconf.h text eol=lf
